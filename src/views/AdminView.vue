@@ -13,9 +13,12 @@ import { GaugeChart, LineChart, PieChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import { categoryName } from '@/constants/categories'
-import { HttpError } from '@/api/http'
+import { createRequestId, HttpError, isCanceledError, recoveryActionText } from '@/api/http'
+import type { PageState } from '@/utils/pageState'
+import { safeErrorText } from '@/utils/safeMessage'
 import { passwordPolicyError } from '@/utils/password'
 import { formatLocalDateTime } from '@/utils/format'
+import { prefersReducedMotion } from '@/utils/motion'
 import {
   createAdminSite,
   createAdminUser,
@@ -62,6 +65,33 @@ const loadingByTab = reactive<Record<TabKey, boolean>>({
 const errorByTab = reactive<Record<TabKey, string>>({ stats: '', sites: '', users: '', logs: '' })
 const loading = computed(() => loadingByTab[activeTab.value])
 const error = computed(() => errorByTab[activeTab.value])
+/** 各 Tab 的请求取消器：切换筛选/重试/卸载时取消旧请求 */
+const controllers: Record<TabKey, AbortController | null> = {
+  stats: null,
+  sites: null,
+  users: null,
+  logs: null,
+}
+function startTabController(tab: TabKey): AbortController {
+  controllers[tab]?.abort()
+  const controller = new AbortController()
+  controllers[tab] = controller
+  return controller
+}
+const tabState = computed<PageState>(() => {
+  const tab = activeTab.value
+  if (errorByTab[tab]) return 'error'
+  if (loadingByTab[tab]) return 'initialLoading'
+  const hasData =
+    tab === 'stats'
+      ? stats.value !== null
+      : tab === 'sites'
+        ? sites.value.length > 0
+        : tab === 'users'
+          ? users.value.length > 0
+          : logs.value.length > 0
+  return hasData ? 'loaded' : 'empty'
+})
 const message = ref('')
 let messageTimer: ReturnType<typeof setTimeout> | null = null
 function flash(text: string): void {
@@ -73,10 +103,22 @@ function flash(text: string): void {
   }, 3000)
 }
 function describeError(err: unknown): string {
-  return err instanceof HttpError ? err.message : err instanceof Error ? err.message : '请求失败'
+  return safeErrorText(err, err instanceof HttpError ? recoveryActionText(err) : '请求失败')
+}
+function retryActiveTab(): void {
+  const tab = activeTab.value
+  if (tab === 'stats') void loadStats()
+  else if (tab === 'sites') void loadSites()
+  else if (tab === 'users') void loadUsers()
+  else void loadLogs()
 }
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', resizeCharts)
   if (messageTimer !== null) clearTimeout(messageTimer)
+  for (const key of Object.keys(controllers) as TabKey[]) {
+    controllers[key]?.abort()
+    controllers[key] = null
+  }
   disposeCharts()
 })
 
@@ -89,10 +131,34 @@ const jobsRef = ref<HTMLElement | null>(null)
 let dailyChart: ECharts | null = null
 let categoryChart: ECharts | null = null
 let jobsChart: ECharts | null = null
+/** 监听图表容器尺寸：侧栏折叠、窗口缩放、网格换列都会触发 resize */
+let chartResizeObserver: { observe: (target: Element) => void; disconnect: () => void } | null =
+  null
 /** 统计请求序号：快速切换 7/30 天时旧响应不能覆盖新结果 */
 let statsRequestId = 0
 
+function resizeCharts(): void {
+  dailyChart?.resize()
+  categoryChart?.resize()
+  jobsChart?.resize()
+}
+
+function disconnectChartResizeObserver(): void {
+  chartResizeObserver?.disconnect()
+  chartResizeObserver = null
+}
+
+function observeChartContainers(): void {
+  disconnectChartResizeObserver()
+  if (typeof window === 'undefined' || typeof window.ResizeObserver !== 'function') return
+  chartResizeObserver = new window.ResizeObserver(() => resizeCharts())
+  for (const el of [dailyRef.value, categoryRef.value, jobsRef.value]) {
+    if (el) chartResizeObserver.observe(el)
+  }
+}
+
 function disposeCharts(): void {
+  disconnectChartResizeObserver()
   dailyChart?.dispose()
   categoryChart?.dispose()
   jobsChart?.dispose()
@@ -103,29 +169,36 @@ function disposeCharts(): void {
 
 async function loadStats(): Promise<void> {
   const requestId = ++statsRequestId
+  const controller = startTabController('stats')
   loadingByTab.stats = true
   errorByTab.stats = ''
   try {
-    const next = await getAdminStats(statsDays.value)
+    const next = await getAdminStats(statsDays.value, { signal: controller.signal })
     if (requestId !== statsRequestId) return
     stats.value = next
     await nextTick()
     if (requestId !== statsRequestId) return
     drawCharts()
   } catch (err) {
+    if (isCanceledError(err) || controller.signal.aborted) return
     if (requestId === statsRequestId) errorByTab.stats = describeError(err)
   } finally {
-    if (requestId === statsRequestId) loadingByTab.stats = false
+    if (requestId === statsRequestId) {
+      loadingByTab.stats = false
+      if (controllers.stats === controller) controllers.stats = null
+    }
   }
 }
 
 function drawCharts(): void {
   if (!stats.value) return
   disposeCharts()
+  const reduceMotion = prefersReducedMotion()
 
   if (dailyRef.value) {
     dailyChart = init(dailyRef.value)
     dailyChart.setOption({
+      animation: !reduceMotion,
       tooltip: { trigger: 'axis' },
       grid: { left: 40, right: 16, top: 24, bottom: 32 },
       xAxis: {
@@ -151,6 +224,7 @@ function drawCharts(): void {
   if (categoryRef.value) {
     categoryChart = init(categoryRef.value)
     categoryChart.setOption({
+      animation: !reduceMotion,
       tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
       legend: { bottom: 0, textStyle: { fontSize: 11 } },
       series: [
@@ -172,6 +246,7 @@ function drawCharts(): void {
   if (jobsRef.value) {
     jobsChart = init(jobsRef.value)
     jobsChart.setOption({
+      animation: !reduceMotion,
       series: [
         {
           type: 'gauge',
@@ -186,7 +261,7 @@ function drawCharts(): void {
           axisLabel: { show: false },
           pointer: { show: false },
           detail: {
-            valueAnimation: true,
+            valueAnimation: !reduceMotion,
             formatter: '{value}%',
             fontSize: 28,
             offsetCenter: [0, '0%'],
@@ -197,6 +272,7 @@ function drawCharts(): void {
       ],
     })
   }
+  observeChartContainers()
 }
 
 watch(statsDays, () => void loadStats())
@@ -227,18 +303,36 @@ const emptySiteForm = (): AdminSiteInput => ({
 const siteForm = ref<AdminSiteInput>(emptySiteForm())
 
 let sitesRequestId = 0
+const siteBusy = reactive<Record<string, boolean>>({})
+type RefreshOutcome = 'ok' | 'failed' | 'superseded'
+function nextIdemKey(): string {
+  return `admin-${createRequestId()}`
+}
 
-async function loadSites(): Promise<void> {
+function appendRefreshHint(message: string, hint: string): string {
+  return message ? `${message}（${hint}）` : hint
+}
+
+async function loadSites(): Promise<RefreshOutcome> {
   const requestId = ++sitesRequestId
+  const controller = startTabController('sites')
   loadingByTab.sites = true
   errorByTab.sites = ''
   try {
-    const next = await listAdminSites()
-    if (requestId === sitesRequestId) sites.value = next
+    const next = await listAdminSites({ signal: controller.signal })
+    if (requestId !== sitesRequestId) return 'superseded'
+    sites.value = next
+    return 'ok'
   } catch (err) {
-    if (requestId === sitesRequestId) errorByTab.sites = describeError(err)
+    if (requestId !== sitesRequestId) return 'superseded'
+    if (isCanceledError(err) || controller.signal.aborted) return 'superseded'
+    errorByTab.sites = describeError(err)
+    return 'failed'
   } finally {
-    if (requestId === sitesRequestId) loadingByTab.sites = false
+    if (requestId === sitesRequestId) {
+      loadingByTab.sites = false
+      if (controllers.sites === controller) controllers.sites = null
+    }
   }
 }
 
@@ -280,9 +374,13 @@ async function submitSite(): Promise<void> {
   siteModalError.value = ''
   errorByTab.sites = ''
   siteSaving.value = true
+  let savedName = ''
   try {
     if (editingSiteName.value === null) {
+      // 后端未对 POST /v1/admin/sites 实现幂等键（契约仅冻结 admin create user / reset-password），
+      // 因此不发送无效 Idempotency-Key；409 冲突按「可能已生效」刷新列表对账。
       await createAdminSite(siteForm.value)
+      savedName = siteForm.value.name.trim()
       flash('站点已新增')
     } else {
       // name 是主键，更新时不能改名；接口型源的抓取地址与 XPath 由 api 配置维护
@@ -295,12 +393,50 @@ async function submitSite(): Promise<void> {
         delete patch.url_xpath
         delete patch.date_xpath
       }
-      await updateAdminSite(editingSiteName.value, patch)
+      const saved = await updateAdminSite(editingSiteName.value, patch)
+      savedName = saved?.name ?? editingSiteName.value
       flash('站点已更新')
     }
     siteModalOpen.value = false
-    await loadSites()
+    // 仅刷新成功才对账；刷新失败保留真实错误并提示手动确认，不伪造「未生效」
+    const refreshed = await loadSites()
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '保存操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
+      return
+    }
+    if (savedName && !sites.value.some((row) => row.name === savedName)) {
+      throw new Error('保存后未在服务端站点列表中确认到该站点')
+    }
   } catch (err) {
+    if (err instanceof HttpError && err.status === 409 && editingSiteName.value === null) {
+      // 创建 409：站点名可能已存在（超时重试/并发创建）；刷新列表按服务端状态对账
+      const refreshed = await loadSites()
+      if (refreshed === 'superseded') return
+      if (refreshed === 'failed') {
+        const hint = appendRefreshHint(
+          errorByTab.sites,
+          '创建操作可能已生效，请手动刷新站点列表确认',
+        )
+        if (siteModalOpen.value && activeTab.value === 'sites') {
+          siteModalError.value = hint
+          errorByTab.sites = ''
+        } else {
+          errorByTab.sites = hint
+        }
+        return
+      }
+      const exists = sites.value.some((row) => row.name === siteForm.value.name.trim())
+      if (exists) {
+        siteModalOpen.value = false
+        flash('站点已存在（可能此前保存已生效），请以列表为准')
+        return
+      }
+    }
     // 弹窗还开着且用户仍在站点 Tab：显示在弹窗里（页面顶部提示会被遮罩挡住）；
     // 用户已切走则落回站点 Tab 的页面级错误，不污染其它 Tab
     if (siteModalOpen.value && activeTab.value === 'sites') {
@@ -315,23 +451,60 @@ async function submitSite(): Promise<void> {
 
 async function removeSite(site: AdminSite): Promise<void> {
   if (!window.confirm(`确定删除站点「${site.name}」吗？删除后不可恢复。`)) return
+  if (siteBusy[site.name]) return
+  siteBusy[site.name] = true
   errorByTab.sites = ''
   try {
     await deleteAdminSite(site.name)
     flash('站点已删除')
-    await loadSites()
+    const refreshed = await loadSites()
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '删除操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
+      return
+    }
+    if (sites.value.some((row) => row.name === site.name)) {
+      throw new Error('服务端列表中仍有该站点，删除未确认')
+    }
   } catch (err) {
     errorByTab.sites = describeError(err)
+  } finally {
+    delete siteBusy[site.name]
   }
 }
 
 async function toggleSite(site: AdminSite): Promise<void> {
+  if (siteBusy[site.name]) return
+  siteBusy[site.name] = true
   errorByTab.sites = ''
+  const target = !site.enabled
   try {
-    await updateAdminSite(site.name, { enabled: !site.enabled })
-    await loadSites()
+    await updateAdminSite(site.name, { enabled: target })
+    const refreshed = await loadSites()
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.sites = appendRefreshHint(
+          errorByTab.sites,
+          '启停操作可能已生效，请手动刷新站点列表确认',
+        )
+      }
+      return
+    }
+    const confirmed = sites.value.find((row) => row.name === site.name)
+    if (!confirmed) {
+      throw new Error('启停更新后未在服务端站点列表中确认到该站点')
+    }
+    if (confirmed.enabled !== target) {
+      throw new Error('站点启停状态未在服务端生效')
+    }
   } catch (err) {
     errorByTab.sites = describeError(err)
+  } finally {
+    delete siteBusy[site.name]
   }
 }
 
@@ -359,32 +532,52 @@ const userForm = ref({
   password: '',
 })
 const tempPassword = ref('')
+function clearTempPassword(): void {
+  tempPassword.value = ''
+}
+/** 幂等重放/未返回临时密码时的显式提示与可操作路径（不能静默当成功） */
+const tempPasswordNotice = ref('')
 
 let usersRequestId = 0
+const userBusy = reactive<Record<string, boolean>>({})
+let userCreateKey = ''
+let userCreateSnapshot = ''
+const resetKeys: Record<number, string> = {}
 
-async function loadUsers(): Promise<void> {
+async function loadUsers(): Promise<RefreshOutcome> {
   const requestId = ++usersRequestId
+  const controller = startTabController('users')
   loadingByTab.users = true
   errorByTab.users = ''
   try {
-    const result = await listAdminUsers({
-      q: appliedUserQuery.value,
-      role: appliedUserRole.value,
-      status: appliedUserStatus.value,
-      limit: USER_PAGE_SIZE,
-      offset: (userPage.value - 1) * USER_PAGE_SIZE,
-    })
-    if (requestId !== usersRequestId) return
+    const result = await listAdminUsers(
+      {
+        q: appliedUserQuery.value,
+        role: appliedUserRole.value,
+        status: appliedUserStatus.value,
+        limit: USER_PAGE_SIZE,
+        offset: (userPage.value - 1) * USER_PAGE_SIZE,
+      },
+      { signal: controller.signal },
+    )
+    if (requestId !== usersRequestId) return 'superseded'
     users.value = result.items
     userTotal.value = result.total
     if (!result.items.length && userPage.value > 1) {
       userPage.value = Math.min(userPage.value - 1, userPages.value)
-      await loadUsers()
+      return await loadUsers()
     }
+    return 'ok'
   } catch (err) {
-    if (requestId === usersRequestId) errorByTab.users = describeError(err)
+    if (requestId !== usersRequestId) return 'superseded'
+    if (isCanceledError(err) || controller.signal.aborted) return 'superseded'
+    errorByTab.users = describeError(err)
+    return 'failed'
   } finally {
-    if (requestId === usersRequestId) loadingByTab.users = false
+    if (requestId === usersRequestId) {
+      loadingByTab.users = false
+      if (controllers.users === controller) controllers.users = null
+    }
   }
 }
 
@@ -405,6 +598,8 @@ function goUserPage(page: number): void {
 function openUserCreate(): void {
   userForm.value = { username: '', display_name: '', department: '', role: 'user', password: '' }
   userModalError.value = ''
+  userCreateKey = nextIdemKey()
+  userCreateSnapshot = ''
   // 不清空 tempPassword：刚重置的临时密码只显示一次，打开又关掉弹窗不能把它弄丢
   userModalOpen.value = true
 }
@@ -425,18 +620,58 @@ async function submitUser(): Promise<void> {
   userModalError.value = ''
   errorByTab.users = ''
   userSaving.value = true
+  tempPasswordNotice.value = ''
+  const usedExplicitPassword = Boolean(userForm.value.password)
+  const createPayload = {
+    username: userForm.value.username.trim(),
+    display_name: userForm.value.display_name,
+    department: userForm.value.department,
+    role: userForm.value.role,
+    ...(userForm.value.password ? { password: userForm.value.password } : {}),
+  }
+  const createSnapshot = JSON.stringify(createPayload)
   try {
-    const created = await createAdminUser({
-      username: userForm.value.username.trim(),
-      display_name: userForm.value.display_name,
-      department: userForm.value.department,
-      role: userForm.value.role,
-      ...(userForm.value.password ? { password: userForm.value.password } : {}),
-    })
-    tempPassword.value = created.temporary_password ?? ''
+    // 幂等键绑定请求体快照：同参数失败重试复用旧键，改了参数就换新键避免 409 冲突
+    if (!userCreateKey || userCreateSnapshot !== createSnapshot) {
+      userCreateKey = nextIdemKey()
+      userCreateSnapshot = createSnapshot
+    }
+    const created = await createAdminUser(createPayload, { idempotencyKey: userCreateKey })
+    userCreateKey = ''
+    userCreateSnapshot = ''
+    const replayed = created.replayed === true || created.temporary_password_redacted === true
+    const temp =
+      typeof created.temporary_password === 'string' &&
+      created.temporary_password.length > 0 &&
+      created.temporary_password_redacted !== true
+        ? created.temporary_password
+        : ''
+    tempPassword.value = temp
     userModalOpen.value = false
-    flash(tempPassword.value ? '账号已创建，请把临时密码交给用户' : '账号已创建')
-    await loadUsers()
+    if (temp) {
+      tempPasswordNotice.value = ''
+      flash('账号已创建，请把临时密码交给用户')
+    } else if (usedExplicitPassword) {
+      // 创建时填了初始密码：服务端按设计不返回临时密码，即使幂等重放也不是「临时密码缺失」
+      tempPasswordNotice.value = replayed
+        ? '操作已重放：账号已创建并使用你设置的初始密码，无需临时密码；如需新密码请在该用户行点击「重置密码」。'
+        : ''
+      flash('账号已创建')
+    } else {
+      tempPasswordNotice.value = replayed
+        ? '操作已重放：临时密码只在首次创建时返回，本次无法再次显示；请在该用户行点击「重置密码」重新生成临时密码。'
+        : '账号已创建，但服务端未返回临时密码；请在该用户行点击「重置密码」重新生成临时密码。'
+      flash('账号已创建，但临时密码未返回，请重新生成')
+    }
+    const refreshed = await loadUsers()
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.users = appendRefreshHint(
+          errorByTab.users,
+          '账号创建可能已生效，请手动刷新账号列表确认',
+        )
+      }
+    }
   } catch (err) {
     if (userModalOpen.value && activeTab.value === 'users') {
       userModalError.value = describeError(err)
@@ -451,27 +686,93 @@ async function submitUser(): Promise<void> {
 async function patchUser(
   user: AdminUser,
   patch: { role?: 'admin' | 'user'; status?: 'active' | 'disabled' },
-): Promise<void> {
+): Promise<boolean> {
+  const key = `user:${user.id}`
+  if (userBusy[key]) return false
+  userBusy[key] = true
   errorByTab.users = ''
   try {
     await updateAdminUser(user.id, patch)
     flash('账号已更新')
-    await loadUsers()
+    const refreshed = await loadUsers()
+    if (refreshed !== 'ok') {
+      if (refreshed === 'failed') {
+        errorByTab.users = appendRefreshHint(
+          errorByTab.users,
+          '账号操作可能已生效，请手动刷新账号列表确认',
+        )
+      }
+      return true
+    }
+    const confirmed = users.value.find((row) => row.id === user.id)
+    if (confirmed) {
+      if (patch.role !== undefined && confirmed.role !== patch.role) {
+        throw new Error('账号角色变更未在服务端生效')
+      }
+      if (patch.status !== undefined && confirmed.status !== patch.status) {
+        throw new Error('账号状态变更未在服务端生效')
+      }
+    }
+    return true
   } catch (err) {
     errorByTab.users = describeError(err)
+    return false
+  } finally {
+    delete userBusy[key]
   }
+}
+
+/** 角色下拉是受控组件：先乐观显示新角色，PATCH/对账失败后恢复原值，避免下拉停留在未生效选项 */
+async function changeUserRole(user: AdminUser, role: 'admin' | 'user'): Promise<void> {
+  if (userBusy[`user:${user.id}`] || user.role === role) return
+  const previousRole = user.role
+  user.role = role
+  const ok = await patchUser(user, { role })
+  if (!ok) user.role = previousRole
 }
 
 async function resetPassword(user: AdminUser): Promise<void> {
   if (window.confirm(`确定重置「${user.username}」的密码吗？`)) {
+    const key = `user:${user.id}`
+    if (userBusy[key]) return
+    userBusy[key] = true
     errorByTab.users = ''
+    tempPasswordNotice.value = ''
     try {
-      const temporary = await resetAdminPassword(user.id)
-      tempPassword.value = temporary
-      flash(`已重置「${user.username}」的密码`)
-      await loadUsers()
+      if (!resetKeys[user.id]) resetKeys[user.id] = nextIdemKey()
+      const result = await resetAdminPassword(user.id, {
+        idempotencyKey: resetKeys[user.id],
+      })
+      delete resetKeys[user.id]
+      const replayed = result.replayed === true || result.temporary_password_redacted === true
+      const temp =
+        typeof result.temporary_password === 'string' &&
+        result.temporary_password.length > 0 &&
+        result.temporary_password_redacted !== true
+          ? result.temporary_password
+          : ''
+      tempPassword.value = temp
+      if (temp) {
+        flash(`已重置「${user.username}」的密码`)
+      } else {
+        tempPasswordNotice.value = replayed
+          ? '重置已重放：临时密码只在首次返回，本次无法再次显示；请再次点击「重置密码」重新生成新的临时密码。'
+          : '密码已重置，但服务端未返回临时密码；请再次点击「重置密码」生成新的临时密码。'
+        flash('密码已重置，但临时密码未返回，请重新生成')
+      }
+      const refreshed = await loadUsers()
+      if (refreshed !== 'ok') {
+        if (refreshed === 'failed') {
+          errorByTab.users = appendRefreshHint(
+            errorByTab.users,
+            '重置可能已生效，请手动刷新账号列表确认',
+          )
+        }
+      }
     } catch (err) {
       errorByTab.users = describeError(err)
+    } finally {
+      delete userBusy[key]
     }
   }
 }
@@ -496,24 +797,32 @@ let logsRequestId = 0
 
 async function loadLogs(): Promise<void> {
   const requestId = ++logsRequestId
+  const controller = startTabController('logs')
   loadingByTab.logs = true
   errorByTab.logs = ''
   try {
-    const result = await listOperationLogs({
-      action: appliedLogAction.value,
-      username: appliedLogUsername.value.trim(),
-      date_from: appliedLogDateFrom.value,
-      date_to: appliedLogDateTo.value,
-      limit: LOG_PAGE_SIZE,
-      offset: (logPage.value - 1) * LOG_PAGE_SIZE,
-    })
+    const result = await listOperationLogs(
+      {
+        action: appliedLogAction.value,
+        username: appliedLogUsername.value.trim(),
+        date_from: appliedLogDateFrom.value,
+        date_to: appliedLogDateTo.value,
+        limit: LOG_PAGE_SIZE,
+        offset: (logPage.value - 1) * LOG_PAGE_SIZE,
+      },
+      { signal: controller.signal },
+    )
     if (requestId !== logsRequestId) return
     logs.value = result.items
     logTotal.value = result.total
   } catch (err) {
+    if (isCanceledError(err) || controller.signal.aborted) return
     if (requestId === logsRequestId) errorByTab.logs = describeError(err)
   } finally {
-    if (requestId === logsRequestId) loadingByTab.logs = false
+    if (requestId === logsRequestId) {
+      loadingByTab.logs = false
+      if (controllers.logs === controller) controllers.logs = null
+    }
   }
 }
 
@@ -572,6 +881,8 @@ function actionLabel(action: string): string {
 
 // ── Tab 调度 ───────────────────────────────────────────
 watch(activeTab, async (tab) => {
+  if (tab !== 'stats') disposeCharts()
+  if (tab !== 'users') clearTempPassword()
   errorByTab[tab] = ''
   if (tab === 'stats') await loadStats()
   else if (tab === 'sites') await loadSites()
@@ -580,18 +891,22 @@ watch(activeTab, async (tab) => {
 })
 
 onMounted(() => {
+  window.addEventListener('resize', resizeCharts)
   void loadStats()
 })
 </script>
 
 <template>
-  <section class="admin">
+  <section class="admin" :data-state="tabState">
     <header class="admin__head">
       <div>
         <h1 class="admin__title">管理控制台</h1>
         <p class="admin__subtitle">站点、账号、统计与操作日志（仅管理员可见）</p>
       </div>
-      <span class="badge">管理员</span>
+      <div class="admin__head-actions">
+        <RouterLink to="/jobs" class="admin__jobs-link">作业状态</RouterLink>
+        <span class="badge">管理员</span>
+      </div>
     </header>
 
     <el-tabs v-model="activeTab" class="tabs" aria-label="管理控制台分区">
@@ -614,10 +929,13 @@ onMounted(() => {
       :closable="false"
       class="notice notice--error"
     />
+    <el-button v-if="error" class="admin__retry" type="primary" plain @click="retryActiveTab">
+      重试
+    </el-button>
     <p v-if="loading" class="notice muted">加载中…</p>
 
     <!-- 统计看板 -->
-    <div v-if="activeTab === 'stats'" class="panel">
+    <div v-if="activeTab === 'stats'" class="panel" data-tab="stats" :data-state="tabState">
       <div class="toolbar">
         <span class="muted">统计范围</span>
         <el-select v-model="statsDays" aria-label="统计天数" class="toolbar__select">
@@ -646,15 +964,15 @@ onMounted(() => {
 
       <div class="charts">
         <article class="chart-card">
-          <h3 class="chart-card__title">采集趋势</h3>
+          <h2 class="chart-card__title">采集趋势</h2>
           <div ref="dailyRef" class="chart" role="img" aria-label="采集趋势折线图" />
         </article>
         <article class="chart-card">
-          <h3 class="chart-card__title">分类分布</h3>
+          <h2 class="chart-card__title">分类分布</h2>
           <div ref="categoryRef" class="chart" role="img" aria-label="分类分布饼图" />
         </article>
         <article class="chart-card">
-          <h3 class="chart-card__title">分析任务成功率</h3>
+          <h2 class="chart-card__title">分析任务成功率</h2>
           <div ref="jobsRef" class="chart" role="img" aria-label="任务成功率仪表盘" />
           <p v-if="stats" class="chart-card__hint">
             成功 {{ stats.jobs.succeeded ?? 0 }} / 失败 {{ stats.jobs.failed ?? 0 }}
@@ -664,7 +982,7 @@ onMounted(() => {
     </div>
 
     <!-- 站点管理 -->
-    <div v-else-if="activeTab === 'sites'" class="panel">
+    <div v-else-if="activeTab === 'sites'" class="panel" data-tab="sites" :data-state="tabState">
       <div class="toolbar">
         <el-button type="primary" @click="openSiteCreate">新增站点</el-button>
         <span class="muted">共 {{ sites.length }} 个站点</span>
@@ -698,18 +1016,39 @@ onMounted(() => {
         </el-table-column>
         <el-table-column label="操作" width="190" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="openSiteEdit(row as AdminSite)">编辑</el-button>
-            <el-button link type="primary" @click="toggleSite(row as AdminSite)">
+            <el-button
+              link
+              type="primary"
+              :disabled="Boolean(siteBusy[row.name])"
+              @click="openSiteEdit(row as AdminSite)"
+            >
+              编辑
+            </el-button>
+            <el-button
+              link
+              type="primary"
+              class="site-toggle"
+              :loading="Boolean(siteBusy[row.name])"
+              @click="toggleSite(row as AdminSite)"
+            >
               {{ row.enabled ? '停用' : '启用' }}
             </el-button>
-            <el-button link type="danger" @click="removeSite(row as AdminSite)">删除</el-button>
+            <el-button
+              link
+              type="danger"
+              class="site-delete"
+              :disabled="Boolean(siteBusy[row.name])"
+              @click="removeSite(row as AdminSite)"
+            >
+              删除
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
     </div>
 
     <!-- 账号管理 -->
-    <div v-else-if="activeTab === 'users'" class="panel">
+    <div v-else-if="activeTab === 'users'" class="panel" data-tab="users" :data-state="tabState">
       <div class="toolbar">
         <el-input
           v-model="userQuery"
@@ -733,12 +1072,30 @@ onMounted(() => {
         <span class="muted">共 {{ userTotal }} 个账号</span>
       </div>
 
-      <el-alert v-if="tempPassword" type="success" show-icon :closable="false" class="notice">
+      <el-alert
+        v-if="tempPassword"
+        type="success"
+        show-icon
+        :closable="true"
+        class="notice temp-password-alert"
+        @close="clearTempPassword"
+      >
         <template #title>
           临时密码：<code class="temp">{{ tempPassword }}</code
           >（仅显示一次，请立即转交用户）
+          <el-button link type="primary" class="temp-password-dismiss" @click="clearTempPassword">
+            隐藏
+          </el-button>
         </template>
       </el-alert>
+      <el-alert
+        v-if="tempPasswordNotice"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="notice temp-password-notice"
+        :title="tempPasswordNotice"
+      />
 
       <el-table :data="users" stripe class="table" empty-text="暂无账号">
         <el-table-column prop="username" label="用户名" min-width="120" />
@@ -750,7 +1107,8 @@ onMounted(() => {
               :model-value="row.role"
               size="small"
               :aria-label="`修改 ${row.username} 的角色`"
-              @change="(value: 'admin' | 'user') => patchUser(row as AdminUser, { role: value })"
+              :disabled="Boolean(userBusy['user:' + row.id])"
+              @change="(value: 'admin' | 'user') => changeUserRole(row as AdminUser, value)"
             >
               <el-option value="user" label="普通用户" />
               <el-option value="admin" label="管理员" />
@@ -772,6 +1130,8 @@ onMounted(() => {
             <el-button
               link
               type="primary"
+              class="user-toggle"
+              :loading="Boolean(userBusy['user:' + row.id])"
               @click="
                 patchUser(row as AdminUser, {
                   status: row.status === 'active' ? 'disabled' : 'active',
@@ -780,7 +1140,13 @@ onMounted(() => {
             >
               {{ row.status === 'active' ? '禁用' : '启用' }}
             </el-button>
-            <el-button link type="primary" @click="resetPassword(row as AdminUser)">
+            <el-button
+              link
+              type="primary"
+              class="user-reset"
+              :disabled="Boolean(userBusy['user:' + row.id])"
+              @click="resetPassword(row as AdminUser)"
+            >
               重置密码
             </el-button>
           </template>
@@ -802,7 +1168,7 @@ onMounted(() => {
     </div>
 
     <!-- 操作日志 -->
-    <div v-else class="panel">
+    <div v-else class="panel" data-tab="logs" :data-state="tabState">
       <div class="toolbar">
         <el-select v-model="logAction" aria-label="动作筛选" class="toolbar__select">
           <el-option value="" label="全部动作" />
@@ -997,12 +1363,25 @@ onMounted(() => {
   font-size: var(--font-size-xs);
 }
 
+.admin__head-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.admin__jobs-link {
+  white-space: nowrap;
+}
+
 .badge {
+  flex-shrink: 0;
   padding: 2px var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--color-primary-bg);
   color: var(--color-primary);
   font-size: var(--font-size-xs);
+  white-space: nowrap;
 }
 
 .tabs {
@@ -1280,6 +1659,10 @@ onMounted(() => {
   font-size: var(--font-size-body);
 }
 
+.temp-password-dismiss {
+  margin-left: var(--space-2);
+}
+
 .modal {
   position: fixed;
   inset: 0;
@@ -1338,6 +1721,12 @@ onMounted(() => {
 @media (max-width: 768px) {
   .admin {
     padding: var(--space-3);
+  }
+
+  .admin__head {
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
   .stats {

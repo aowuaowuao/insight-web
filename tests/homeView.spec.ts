@@ -4,6 +4,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { RouterLink, createMemoryHistory, createRouter, type Router } from 'vue-router'
+import { HttpError } from '@/api/http'
 
 vi.mock('@/api/articles', () => ({ listArticles: vi.fn() }))
 vi.mock('@/api/category', () => ({ categoryStats: vi.fn(), listCategories: vi.fn() }))
@@ -103,7 +104,9 @@ beforeEach(() => {
         title: '推荐公告一',
         relevance: 0.61,
         profile_reason: '匹配关注行业',
-        relevance_score: 0.92,
+        relevance_score: 0.2,
+        value_score: 0.92,
+        value_band: 'high',
       },
       {
         ...article,
@@ -111,7 +114,9 @@ beforeEach(() => {
         title: '推荐公告二',
         relevance: 0.98,
         profile_reason: '内容质量综合评分',
-        relevance_score: 0.71,
+        relevance_score: 0.98,
+        value_score: 0.71,
+        value_band: 'medium',
       },
     ],
     personalized: true,
@@ -148,32 +153,53 @@ beforeEach(() => {
 })
 
 describe('HomeView 推荐与待办', () => {
-  it('推荐使用文章级 relevance_score，不再按分类置信度或画像综合分自算', async () => {
+  it('推荐优先使用 value_score 与 value_band，不再按分类置信度或画像综合分自算', async () => {
     const wrapper = await mountHome()
-    expect(vi.mocked(listRecommendations)).toHaveBeenCalledWith(10)
+    expect(vi.mocked(listRecommendations)).toHaveBeenCalledWith(
+      10,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
     expect(wrapper.text()).toContain('按你的关注领域、收藏与浏览记录排序')
     const scores = wrapper.findAll('.rec__meta .score__value').map((node) => node.text())
     expect(scores).toEqual(['92', '71'])
+    const badges = wrapper.findAll('.rec__meta .score')
+    expect(badges[0]!.classes()).toContain('score--high')
+    expect(badges[1]!.classes()).toContain('score--medium')
+    expect(badges[0]!.text()).toContain('价值')
   })
 
-  it('本周高相关卡按文章级 relevance_score 统计近 7 天', async () => {
+  it('本周高价值卡按服务端 value_band 统计近 7 天，缺失回退显示分 ≥80', async () => {
     vi.mocked(listArticles).mockResolvedValue({
       items: [
-        { ...article, article_id: 'today-high', published_at: localDay(0) + ' 09:00:00' },
+        {
+          ...article,
+          article_id: 'today-band-high',
+          published_at: localDay(0) + ' 09:00:00',
+          value_score: 0.3,
+          value_band: 'high',
+        },
+        {
+          ...article,
+          article_id: 'today-fallback',
+          published_at: localDay(0) + ' 09:00:00',
+          relevance_score: 0.82,
+        },
+        {
+          ...article,
+          article_id: 'today-band-medium',
+          published_at: localDay(0) + ' 09:00:00',
+          value_score: 0.99,
+          value_band: 'medium',
+        },
         {
           ...article,
           article_id: 'old-high',
           published_at: localDay(-10) + ' 09:00:00',
-          relevance_score: 0.99,
-        },
-        {
-          ...article,
-          article_id: 'yesterday-low',
-          published_at: localDay(-1) + ' 09:00:00',
-          relevance_score: 0.5,
+          value_score: 0.99,
+          value_band: 'high',
         },
       ],
-      total: 3,
+      total: 4,
       limit: 100,
       offset: 0,
       sort: 'published_desc',
@@ -181,14 +207,18 @@ describe('HomeView 推荐与待办', () => {
     })
     const wrapper = await mountHome()
     const cards = wrapper.findAll('.cards__item')
-    expect(cards[1].text()).toContain('近 7 天高相关度公告')
-    expect(cards[1].find('.cards__value').text()).toContain('1')
-    expect(cards[1].text()).toContain('文章相关度 ≥80 分（最新 100 篇、近 7 天）')
+    expect(cards[1].text()).toContain('近 7 天高价值公告')
+    expect(cards[1].find('.cards__value').text()).toContain('2')
+    expect(cards[1].text()).toContain('高价值公告（最新 100 篇、近 7 天）')
+    expect(cards[1].text()).not.toContain('文章相关度')
   })
 
   it('待办卡显示后端总数，明细只展示 Top5，链接指向项目申报分类', async () => {
     const wrapper = await mountHome()
-    expect(vi.mocked(listTodos)).toHaveBeenCalledWith(5)
+    expect(vi.mocked(listTodos)).toHaveBeenCalledWith(
+      5,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
     const cards = wrapper.findAll('.cards__item')
     expect(cards[2].text()).toContain('22')
     expect(wrapper.text()).toContain('近期申报截止')
@@ -223,5 +253,258 @@ describe('HomeView 推荐与待办', () => {
     const wrapper = await mountHome()
     expect(wrapper.text()).toContain('按内容质量与新鲜度排序')
     expect(wrapper.text()).toContain('申报清单生成')
+  })
+})
+
+describe('HomeView：自动刷新、单飞与卸载中止', () => {
+  async function mountHomeWithFakeTimers() {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    await Promise.resolve()
+    return wrapper
+  }
+
+  it('5 分钟自动刷新到点执行；卸载后清理定时器不再请求', async () => {
+    const wrapper = await mountHomeWithFakeTimers()
+    expect(listArticles).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(listArticles).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(listArticles).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(20 * 60 * 1000)
+    expect(listArticles).toHaveBeenCalledTimes(3)
+    vi.useRealTimers()
+  })
+
+  it('单飞：上一次加载未完成时自动刷新不会重叠发请求；完成后恢复节奏', async () => {
+    let resolveList: (value: unknown) => void = () => {}
+    let capturedSignal: AbortSignal | undefined
+    vi.mocked(listArticles).mockImplementationOnce((options) => {
+      capturedSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveList = resolve
+      }) as never
+    })
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(listArticles).toHaveBeenCalledTimes(1)
+    expect(capturedSignal).toBeInstanceOf(AbortSignal)
+    // 自动刷新时间到，但首屏请求仍在飞：不重叠
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(listArticles).toHaveBeenCalledTimes(1)
+    resolveList({
+      items: [article],
+      total: 1,
+      limit: 100,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(listArticles).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('卸载时中止全部在途分块请求，迟到响应不再写状态', async () => {
+    let resolveList: (value: unknown) => void = () => {}
+    let pageSignal: AbortSignal | undefined
+    vi.mocked(listArticles).mockImplementationOnce((options) => {
+      pageSignal = options?.signal
+      return new Promise((resolve) => {
+        resolveList = resolve
+      }) as never
+    })
+    // 其余分块也保持在途，验证卸载会中止每一个区块自己的请求
+    vi.mocked(categoryStats).mockImplementation(() => new Promise(() => {}) as never)
+    vi.mocked(listCategories).mockImplementation(() => new Promise(() => {}) as never)
+    vi.mocked(listRecommendations).mockImplementation(() => new Promise(() => {}) as never)
+    vi.mocked(listTodos).mockImplementation(() => new Promise(() => {}) as never)
+    const wrapper = await mountHome()
+    expect(pageSignal).toBeInstanceOf(AbortSignal)
+    expect(pageSignal?.aborted).toBe(false)
+    const signals = [
+      vi.mocked(categoryStats).mock.calls[0]?.[0]?.signal,
+      vi.mocked(listCategories).mock.calls[0]?.[0]?.signal,
+      vi.mocked(listRecommendations).mock.calls[0]?.[1]?.signal,
+      vi.mocked(listTodos).mock.calls[0]?.[1]?.signal,
+    ]
+    expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true)
+    wrapper.unmount()
+    expect(pageSignal?.aborted).toBe(true)
+    expect(signals.every((signal) => signal?.aborted === true)).toBe(true)
+    resolveList({
+      items: [article],
+      total: 1,
+      limit: 100,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('最新公告')
+  })
+
+  it('全部接口失败：显示错误提示、不刷新「数据更新于」、卡片显示占位', async () => {
+    vi.mocked(listArticles).mockRejectedValue(new Error('a'))
+    vi.mocked(categoryStats).mockRejectedValue(new Error('b'))
+    vi.mocked(listCategories).mockRejectedValue(new Error('c'))
+    vi.mocked(listRecommendations).mockRejectedValue(new Error('d'))
+    vi.mocked(listTodos).mockRejectedValue(new Error('e'))
+    const wrapper = await mountHome()
+    expect(wrapper.text()).toContain('部分数据加载失败')
+    expect(wrapper.text()).toContain('公告列表')
+    expect(wrapper.text()).toContain('推荐')
+    expect(wrapper.text()).toContain('待办')
+    expect(wrapper.text()).toContain('分类分布')
+    expect(wrapper.find('.home__refresh').exists()).toBe(false)
+    expect(wrapper.find('.cards__placeholder').exists()).toBe(true)
+  })
+
+  it('待办卡失败但公告列表情成功时：待办显示占位，其余块正常', async () => {
+    vi.mocked(listTodos).mockRejectedValue(new Error('todo down'))
+    const wrapper = await mountHome()
+    const cards = wrapper.findAll('.cards__item')
+    expect(cards[0].text()).toContain('1')
+    expect(cards[2].text()).toContain('—')
+    expect(wrapper.text()).toContain('部分数据加载失败：待办')
+  })
+})
+
+describe('HomeView 429 Retry-After 按服务端等待（不固定轮询/不强刷）', () => {
+  it('429 带 Retry-After 时重排自动刷新，等待期内人工刷新不发请求，到点后恢复', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+    vi.mocked(listArticles).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 120, retryable: true }),
+    )
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('更新失败，显示上次结果')
+
+    // 等待期内不发自动刷新，人工点刷新也被服务端等待门槛挡住
+    await vi.advanceTimersByTimeAsync(60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    await wrapper
+      .findAll('button')
+      .find((node) => node.text().includes('刷新数据'))!
+      .trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+
+    // 再等 60s 到达 Retry-After 门槛后恢复自动刷新
+    vi.mocked(listArticles).mockResolvedValue({
+      items: [article],
+      total: 1,
+      limit: 100,
+      offset: 0,
+      sort: 'published_desc',
+      undatedExcluded: 0,
+    })
+    await vi.advanceTimersByTimeAsync(60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('分类统计 500 与分类列表 429 同时失败时，仍按分类列表的 Retry-After 等待十分钟', async () => {
+    vi.useFakeTimers()
+    vi.mocked(categoryStats).mockRejectedValueOnce(new Error('统计 500'))
+    vi.mocked(listCategories).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 600, retryable: true }),
+    )
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('统计 500')
+
+    // 5 分钟时仍处在分类列表要求的 600 秒等待期内，不得提前自动刷新
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(1)
+
+    // 到第 10 分钟门槛后恢复刷新
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(categoryStats)).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(listCategories)).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('区块直接重试（重试公告）也遵守 Retry-After 等待门槛，到点后恢复', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+    vi.mocked(listArticles).mockRejectedValueOnce(
+      new HttpError(429, '太频繁', { retryAfterSeconds: 120, retryable: true }),
+    )
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+    const retry = wrapper.findAll('button').find((node) => node.text().trim() === '重试公告')
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(120 * 1000)
+    expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+})
+
+describe('HomeView 静态审查修复：页面隐藏暂停自动刷新', () => {
+  it('隐藏期间不后台刷新，回到前台立即补拉一次并重新计时', async () => {
+    vi.useFakeTimers()
+    const router = makeRouter()
+    await router.push('/')
+    await router.isReady()
+    const wrapper = mount(HomeView, { global: { plugins: [router] } })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(1)
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+      expect(vi.mocked(listArticles)).toHaveBeenCalledTimes(3)
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 })

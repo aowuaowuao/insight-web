@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { HttpError } from '@/api/http'
 
 const loginMock = vi.fn()
 const logoutMock = vi.fn()
@@ -21,6 +22,7 @@ vi.mock('@/api/auth', () => ({
 
 import LoginView from '@/views/LoginView.vue'
 import { useAuthStore } from '@/stores/auth'
+import { STORAGE_KEYS } from '@/utils/storageKeys'
 
 const Blank = { template: '<div />' }
 
@@ -307,5 +309,101 @@ describe('LoginView', () => {
     void wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(loginMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('LoginView 边界补充', () => {
+  it('表单校验未通过时不发登录请求并复位提交态', async () => {
+    const { wrapper } = await mountLogin()
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('admin')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(loginMock).not.toHaveBeenCalled()
+    const button = wrapper.findAll('button').find((node) => node.text().includes('登'))
+    expect(button?.text()).not.toContain('登录中')
+  })
+
+  it('redirect 指向登录页自身时回退到默认页', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
+    const { wrapper, router } = await mountLogin('/login?redirect=/login')
+    await fillAndSubmit(wrapper)
+    expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('WP5 脱敏：服务端返回内部堆栈/密钥特征时不直出原始 message', async () => {
+    loginMock.mockRejectedValue(new HttpError(401, 'Traceback (most recent call last): token=abc'))
+    const { wrapper } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(wrapper.text()).not.toContain('Traceback')
+    expect(wrapper.text()).not.toContain('token=abc')
+    expect(wrapper.text()).toContain('登录失败')
+  })
+
+  it('WP5 traceId：401 登录失败在安全展示服务端消息的同时展示请求编号', async () => {
+    loginMock.mockRejectedValue(
+      new HttpError(401, '用户名或密码错误，还可尝试 4 次', { traceId: 'trace-login-9' }),
+    )
+    const { wrapper } = await mountLogin('/login')
+    await fillAndSubmit(wrapper)
+    expect(wrapper.find('.el-alert__title').text()).toBe('用户名或密码错误，还可尝试 4 次')
+    expect(wrapper.find('.login__trace').text()).toContain('请求编号：trace-login-9')
+  })
+
+  it('登录成功但路由跳转异常时显示网络异常文案（Error 与字符串两种）', async () => {
+    loginMock.mockResolvedValue({ token: 'tok-1', expires_at: '', user: REGULAR_USER })
+    const first = await mountLogin()
+    const spy1 = vi.spyOn(first.router, 'replace').mockRejectedValue(new Error('route boom'))
+    await fillAndSubmit(first.wrapper)
+    expect(first.wrapper.text()).toContain('网络异常：route boom')
+    spy1.mockRestore()
+    first.wrapper.unmount()
+
+    const second = await mountLogin()
+    const spy2 = vi.spyOn(second.router, 'replace').mockRejectedValue('bad')
+    await fillAndSubmit(second.wrapper)
+    expect(second.wrapper.text()).toContain('网络异常，请检查网络后重试')
+    spy2.mockRestore()
+  })
+
+  it('填写被锁账号显示倒计时、拒绝提交，锁到期自动清除提示并停止计时', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-30T10:00:00Z'))
+    localStorage.setItem(
+      STORAGE_KEYS.AUTH_LOCK,
+      JSON.stringify({
+        active: '',
+        accounts: {
+          admin: { failed: 5, lockedUntil: Date.now() + 3000 },
+        },
+      }),
+    )
+    const router = makeRouter()
+    await router.push('/login')
+    await router.isReady()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = mount(LoginView, {
+      global: { plugins: [router, pinia], stubs: { RouterLink: false } },
+    })
+    await wrapper.vm.$nextTick()
+    const inputs = wrapper.findAll('input')
+    await inputs[0]!.setValue('admin')
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('账号已锁定')
+
+    await wrapper.find('form').trigger('submit')
+    await wrapper.vm.$nextTick()
+    expect(loginMock).not.toHaveBeenCalled()
+    // 锁定期内表单错误被 warning 条替代，提交按钮禁用
+    expect(wrapper.find('.login__submit').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('账号已锁定，请 1 分钟后再试')
+
+    vi.advanceTimersByTime(3100)
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).not.toContain('账号已锁定')
+    expect(wrapper.find('.login__submit').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 })

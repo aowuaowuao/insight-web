@@ -17,11 +17,15 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
+    "test:e2e": "playwright test",
+    "test:e2e:matrix": "playwright test -c playwright.matrix.config.ts",
     "prepare": "husky"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
+    "@types/dompurify": "^3.0.5",
     "axios": "^1.21.1",
+    "dompurify": "^3.5.3",
     "echarts": "^5.6.0",
     "element-plus": "^2.14.8",
     "markdown-it": "^14.3.3",
@@ -30,9 +34,11 @@
     "vue-router": "^4.5.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@commitlint/cli": "^20.1.0",
     "@commitlint/config-conventional": "^20.0.0",
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "1.66.1",
     "@types/markdown-it": "^14.2.0",
     "@types/node": "^26.6.6",
     "@vitejs/plugin-vue": "^6.0.11",
@@ -68,5 +74,10 @@
     "*.{json,md}": [
       "prettier --write"
     ]
+  },
+  "overrides": {
+    "htmlparser2": {
+      "domutils": "4.1.2"
+    }
   }
 }
